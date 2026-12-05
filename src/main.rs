@@ -8,6 +8,7 @@ extern crate cfg_if;
 extern crate log;
 
 mod buffer;
+mod capacity;
 mod com;
 mod config;
 mod cpu_worker;
@@ -20,6 +21,8 @@ mod poc_hashing;
 mod reader;
 mod requests;
 mod shabal256;
+mod status;
+mod systemd;
 #[cfg(test)]
 mod test_support;
 mod utils;

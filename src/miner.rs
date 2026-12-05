@@ -1,4 +1,5 @@
 use crate::buffer::AlignedBuffer;
+use crate::capacity::CapacityEstimator;
 use crate::com::api::MiningInfoResponse as MiningInfo;
 use crate::config::Cfg;
 use crate::cpu_worker::create_cpu_worker_task;
@@ -24,7 +25,7 @@ use futures_util::stream::StreamExt;
 #[cfg(feature = "opencl")]
 use ocl_core::Mem;
 use std::cmp::{max, min};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::read_dir;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -43,6 +44,20 @@ const UNHEALTHY_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 /// this is at risk of being interrupted by the next block, which costs
 /// submissions and makes the pool underestimate the farm's capacity.
 const ROUND_TIME_WARN: Duration = Duration::from_secs(180);
+
+/// Completed rounds kept for the status endpoint's history.
+pub const ROUND_HISTORY: usize = 120;
+
+/// One configured plot directory as the last scan saw it.
+#[derive(Clone, Debug, Serialize)]
+pub struct DirInfo {
+    pub path: String,
+    pub files: usize,
+    pub nonces: u64,
+    pub bus: String,
+    pub direct_io: bool,
+    pub readable: bool,
+}
 
 pub struct Miner {
     plot_dirs: Vec<PathBuf>,
@@ -64,6 +79,14 @@ pub struct Miner {
     plot_missing_grace: Duration,
     /// Plots that a rescan could not find, and since when.
     missing_since: Mutex<HashMap<PathBuf, Instant>>,
+    /// Per-directory result of the last scan, and how many plots are kept as
+    /// placeholders right now (for the status endpoint).
+    dirs: Mutex<(Vec<DirInfo>, usize)>,
+    /// Pool URL without credentials or query, for display.
+    pool_url: String,
+    status_listen: Option<String>,
+    started: Instant,
+    watchdog: Mutex<crate::systemd::Watchdog>,
 }
 
 pub struct State {
@@ -96,6 +119,17 @@ pub struct State {
     early_submitted: HashMap<u64, u64>,
     /// Duration of the previous completed round, for the early-submit rule.
     last_round_ms: u64,
+    last_round_speed_mibs: f64,
+    /// Completed rounds: (duration ms, MiB/s), newest last.
+    round_history: VecDeque<(u64, f64)>,
+    /// When the current block arrived.
+    block_received: Option<Instant>,
+    /// Best raw hit per account seen in the current block, before any
+    /// target-deadline filtering (input to the capacity estimate).
+    round_best_hit: HashMap<u64, u64>,
+    /// Plotted nonces per account, from the last scan.
+    plotted_by_account: HashMap<u64, u64>,
+    pub estimator: CapacityEstimator,
 }
 
 impl State {
@@ -121,7 +155,24 @@ impl State {
             best_nonce: HashMap::new(),
             early_submitted: HashMap::new(),
             last_round_ms: 0,
+            last_round_speed_mibs: 0.0,
+            round_history: VecDeque::new(),
+            block_received: None,
+            round_best_hit: HashMap::new(),
+            plotted_by_account: HashMap::new(),
+            estimator: CapacityEstimator::new(),
         }
+    }
+
+    /// Feed the current block's best hits to the capacity estimate.
+    /// `complete`: the scan of this block finished.
+    fn record_round_for_estimate(&mut self, complete: bool) {
+        let hits = std::mem::take(&mut self.round_best_hit);
+        if self.reader_task_count == 0 || self.plotted_by_account.is_empty() {
+            return;
+        }
+        self.estimator
+            .record_block(&hits, self.plotted_by_account.keys(), complete);
     }
 
     /// Apply a new block.  Returns `false` (and changes nothing) when the
@@ -164,6 +215,8 @@ impl State {
         self.scoop = scoop;
 
         self.round_started = Instant::now();
+        self.block_received = Some(self.round_started);
+        self.round_best_hit.clear();
         self.processed_reader_tasks = 0;
         self.chunks_expected = 0;
         self.chunks_seen = 0;
@@ -307,6 +360,20 @@ pub struct PlotScan {
     pub had_errors: bool,
     pub had_empty_dir: bool,
     pub plot_count: usize,
+    pub dirs: Vec<DirInfo>,
+}
+
+/// Mined nonces per account across all drives (plots are not being read
+/// while this runs: the map comes straight from a scan or a merge).
+fn nonces_by_account(drives: &DriveMap) -> HashMap<u64, u64> {
+    let mut out: HashMap<u64, u64> = HashMap::new();
+    for plots in drives.values() {
+        for plot in plots.iter() {
+            let plot = lock_or_recover(plot);
+            *out.entry(plot.meta.account_id).or_default() += plot.meta.nonces;
+        }
+    }
+    out
 }
 
 impl PlotScan {
@@ -358,6 +425,7 @@ fn scan_plots(plot_dirs: &[PathBuf], use_direct_io: bool, dummy: bool, verbose: 
     let mut scan_had_errors = false;
     let mut had_empty_plot_dir = false;
     let mut plot_count = 0usize;
+    let mut dirs = Vec::new();
 
     for plot_dir in plot_dirs {
         let dir_str = plot_dir.to_string_lossy();
@@ -402,9 +470,25 @@ fn scan_plots(plot_dirs: &[PathBuf], use_direct_io: bool, dummy: bool, verbose: 
             Err(e) => {
                 scan_had_errors = true;
                 warn!("could not read dir {}: {}", dir_str, e);
+                dirs.push(DirInfo {
+                    path: dir_str.to_string(),
+                    files: 0,
+                    nonces: 0,
+                    bus: bus_type.label().to_string(),
+                    direct_io: false,
+                    readable: false,
+                });
                 continue;
             }
         }
+        dirs.push(DirInfo {
+            path: dir_str.to_string(),
+            files: num_plots,
+            nonces: local_capacity,
+            bus: bus_type.label().to_string(),
+            direct_io: direct_io_plots > 0,
+            readable: true,
+        });
 
         let bus_label = match bus_type {
             BusType::Unknown => String::new(),
@@ -460,6 +544,7 @@ fn scan_plots(plot_dirs: &[PathBuf], use_direct_io: bool, dummy: bool, verbose: 
         had_errors: scan_had_errors,
         had_empty_dir: had_empty_plot_dir,
         plot_count,
+        dirs,
     }
 }
 
@@ -545,6 +630,89 @@ fn merge_retained(
     }
 
     (fresh, nonces * SCOOP_SIZE, retained, dropped)
+}
+
+/// Wait for Ctrl-C or (on Unix) SIGTERM, which is what `systemctl stop`
+/// sends.  Returns which one arrived.
+async fn wait_for_shutdown() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                _ = tokio::signal::ctrl_c() => "interrupted (Ctrl-C)",
+                _ = term.recv() => "stop requested (SIGTERM)",
+            };
+        }
+    }
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => "interrupted (Ctrl-C)",
+        Err(e) => {
+            error!("failed to listen for shutdown signal: {}", e);
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+}
+
+/// The effective-capacity part of the periodic metrics report.
+fn capacity_report(state: &State) -> String {
+    use crate::capacity::{nonces_to_tib, MIN_BLOCKS, WINDOW};
+    let mut accounts: Vec<(&u64, &u64)> = state.plotted_by_account.iter().collect();
+    if accounts.is_empty() {
+        return String::new();
+    }
+    accounts.sort();
+    let mut out = format!(
+        "Effective capacity (from the best deadline of up to {} blocks; what a pool can infer):\n",
+        WINDOW
+    );
+    for (account, plotted) in accounts {
+        let plotted_tib = nonces_to_tib(*plotted as f64);
+        let est = &state.estimator;
+        match est.all_blocks(*account) {
+            Some(all) => {
+                out.push_str(&format!(
+                    "  Account {}: {:.2} TiB of {:.2} TiB plotted ({:.0}%), 90% range {:.2}-{:.2} TiB over {} blocks",
+                    account,
+                    all.tib(),
+                    plotted_tib,
+                    if plotted_tib > 0.0 { all.tib() / plotted_tib * 100.0 } else { 0.0 },
+                    nonces_to_tib(all.low),
+                    nonces_to_tib(all.high),
+                    all.blocks
+                ));
+                if let Some(c) = est.complete_rounds(*account) {
+                    if c.blocks != all.blocks {
+                        out.push_str(&format!("; complete rounds only: {:.2} TiB", c.tib()));
+                    }
+                }
+                let missing = est.blocks_without_result(*account);
+                if missing > 0 {
+                    out.push_str(&format!("; {} block(s) without any result", missing));
+                }
+                out.push('\n');
+            }
+            None => out.push_str(&format!(
+                "  Account {}: collecting ({} of {} blocks), {:.2} TiB plotted\n",
+                account,
+                est.blocks(*account),
+                MIN_BLOCKS,
+                plotted_tib
+            )),
+        }
+    }
+    out
+}
+
+/// The pool URL for display: no user name, password, query or fragment.
+fn display_url(url: &url::Url) -> String {
+    let mut u = url.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    u.to_string()
 }
 
 /// Capacity in GiB as reported to pools/proxies in the `X-Capacity` header.
@@ -775,6 +943,11 @@ impl Miner {
         let metrics = new_shared_metrics();
         let disk_health = new_shared_disk_health();
 
+        let mut state = State::new();
+        state.plotted_by_account = nonces_by_account(&scan.drives);
+        let dirs = scan.dirs;
+        let pool_url = display_url(&cfg.url);
+
         let round_bytes = scan.round_bytes;
         let reader = Reader::new(
             scan.drives,
@@ -813,7 +986,7 @@ impl Miner {
             target_deadline: cfg.target_deadline,
             account_id_to_target_deadline: cfg.account_id_to_target_deadline,
             request_handler,
-            state: Arc::new(Mutex::new(State::new())),
+            state: Arc::new(Mutex::new(state)),
             // floor at 1s to protect servers
             get_mining_info_interval: max(1000, cfg.get_mining_info_interval),
             wakeup_after: if cfg.hdd_wakeup_after > 0 {
@@ -827,6 +1000,11 @@ impl Miner {
             disk_health,
             plot_missing_grace: Duration::from_secs(cfg.plot_missing_grace),
             missing_since: Mutex::new(HashMap::new()),
+            dirs: Mutex::new((dirs, 0)),
+            pool_url,
+            status_listen: cfg.status_listen.clone(),
+            started: Instant::now(),
+            watchdog: Mutex::new(crate::systemd::Watchdog::from_env()),
         })
     }
 
@@ -848,6 +1026,7 @@ impl Miner {
             }
         };
         let scan_healthy = scan.is_healthy();
+        let scan_dirs = scan.dirs;
 
         // Merge with what is currently mined so a bay that is briefly gone
         // keeps its capacity.  Only the reader lock is held here; the state
@@ -893,8 +1072,12 @@ impl Miner {
         }
 
         let drive_count = drives.len();
+        let plotted = nonces_by_account(&drives);
         lock_or_recover(&self.reader).update_plots(drives, new_size, self.benchmark_cpu);
         self.request_handler.update_capacity(capacity_gib(new_size));
+        // No other lock is held here (see above).
+        lock_or_recover(&self.state).plotted_by_account = plotted;
+        *lock_or_recover(&self.dirs) = (scan_dirs, retained.len());
 
         if old_size != new_size {
             info!(
@@ -927,6 +1110,13 @@ impl Miner {
             .take()
             .expect("nonce receiver is taken exactly once");
         let miner = Arc::new(self);
+
+        // --- status endpoint ---------------------------------------------------
+        if let Some(addr) = miner.status_listen.clone() {
+            let m = miner.clone();
+            let snapshot: crate::status::Snapshot = Arc::new(move || m.status_snapshot());
+            tokio::spawn(crate::status::serve(addr, snapshot));
+        }
 
         // --- mining info polling -------------------------------------------------
         let miner_for_interval = miner.clone();
@@ -964,7 +1154,8 @@ impl Miner {
                     let miner = miner_metrics.clone();
                     async move {
                         let summary = read_or_recover(&miner.metrics).summary();
-                        info!("\n{}", summary);
+                        let capacity = capacity_report(&lock_or_recover(&miner.state));
+                        info!("\n{}{}", summary, capacity);
                         let disk_health = read_or_recover(&miner.disk_health);
                         if disk_health.has_unhealthy_drives() {
                             warn!("\n{}", disk_health.health_summary());
@@ -992,16 +1183,141 @@ impl Miner {
                 .await;
         });
 
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("shutdown requested, exiting"),
-            Err(e) => {
-                error!("failed to listen for shutdown signal: {}", e);
-                loop {
-                    sleep(Duration::from_secs(3600)).await;
-                }
-            }
+        crate::systemd::ready();
+        if lock_or_recover(&miner.watchdog).enabled() {
+            info!("systemd watchdog enabled");
         }
+
+        let signal = wait_for_shutdown().await;
+        info!("{}, exiting", signal);
+        crate::systemd::stopping();
         process::exit(0);
+    }
+
+    /// Everything the status endpoint reports.  Takes each lock on its own
+    /// (never nested), so it cannot deadlock with the mining tasks.
+    pub fn status_snapshot(&self) -> crate::status::Status {
+        use crate::capacity::nonces_to_tib;
+        use crate::metrics::HealthStatus;
+        use crate::status::*;
+
+        let mut status = Status {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            backend: crate::cpu_worker::backend_name().to_string(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            ..Default::default()
+        };
+        status.pool.url = self.pool_url.clone();
+
+        {
+            let state = lock_or_recover(&self.state);
+            status.pool.state = if state.outage {
+                "unreachable"
+            } else if state.height == 0 {
+                "waiting"
+            } else {
+                "connected"
+            }
+            .to_string();
+            status.block = BlockStatus {
+                height: state.height,
+                scoop: state.scoop,
+                base_target: state.base_target,
+                target_deadline: (state.server_target_deadline != u64::MAX)
+                    .then_some(state.server_target_deadline),
+                age_secs: state.block_received.map(|t| t.elapsed().as_secs()),
+                scanning: state.scanning,
+                drives_done: state.processed_reader_tasks,
+                drives_total: state.reader_task_count,
+            };
+            let mut accounts: Vec<(&u64, &u64)> = state.plotted_by_account.iter().collect();
+            accounts.sort();
+            for (account, plotted) in accounts {
+                let all = state.estimator.all_blocks(*account);
+                let complete = state.estimator.complete_rounds(*account);
+                let best = state
+                    .account_id_to_best_deadline
+                    .get(account)
+                    .copied()
+                    .filter(|d| *d != u64::MAX);
+                status.capacity.plotted_nonces += plotted;
+                status.capacity.accounts.push(AccountStatus {
+                    account_id: *account,
+                    plotted_tib: nonces_to_tib(*plotted as f64),
+                    effective_tib: all.map(|e| e.tib()),
+                    effective_low_tib: all.map(|e| nonces_to_tib(e.low)),
+                    effective_high_tib: all.map(|e| nonces_to_tib(e.high)),
+                    complete_rounds_tib: complete.map(|e| e.tib()),
+                    blocks: state.estimator.blocks(*account),
+                    blocks_without_result: state.estimator.blocks_without_result(*account),
+                    best_deadline: best,
+                });
+            }
+            status.capacity.plotted_tib = nonces_to_tib(status.capacity.plotted_nonces as f64);
+            status.rounds.last_ms = state.round_history.back().map(|r| r.0);
+            status.rounds.last_speed_mibs = state.round_history.back().map(|r| r.1);
+            status.rounds.history = state.round_history.iter().copied().collect();
+        }
+        {
+            let m = read_or_recover(&self.metrics);
+            status.rounds.completed = m.rounds_completed;
+            status.rounds.interrupted = m.rounds_interrupted;
+            if m.rounds_completed > 0 {
+                status.rounds.avg_ms = Some(m.avg_round_time_ms);
+                status.rounds.max_ms = Some(m.max_round_time_ms);
+            }
+            status.submissions = SubmissionStatus {
+                total: m.total_submissions,
+                accepted: m.successful_submissions,
+                failed: m.failed_submissions,
+                last_accepted: m.last_accepted.map(|(account_id, nonce, deadline, at)| {
+                    LastAccepted {
+                        account_id,
+                        nonce,
+                        deadline,
+                        at,
+                    }
+                }),
+            };
+            status.errors = ErrorStatus {
+                io: m.total_io_errors,
+                network: m.network_errors,
+            };
+        }
+        {
+            let health = read_or_recover(&self.disk_health);
+            let mut drives: Vec<DriveStatus> = health
+                .drives()
+                .map(|d| DriveStatus {
+                    id: d.drive_id.clone(),
+                    status: match d.health_status() {
+                        HealthStatus::Healthy => "healthy",
+                        HealthStatus::Warning => "warning",
+                        HealthStatus::Critical => "critical",
+                    }
+                    .to_string(),
+                    reads: d.total_reads,
+                    failed_reads: d.failed_reads,
+                    consecutive_errors: d.consecutive_errors,
+                    last_round_ms: d.last_round_ms,
+                    last_speed_mibs: d.last_speed_mibs(),
+                    slowest_round_ms: d.slowest_round_ms,
+                })
+                .collect();
+            drives.sort_by(|a, b| a.id.cmp(&b.id));
+            status.drives = drives;
+        }
+        {
+            let dirs = lock_or_recover(&self.dirs);
+            status.dirs = dirs.0.clone();
+            status.capacity.plots_unreadable = dirs.1;
+            status.capacity.plot_files = dirs.0.iter().map(|d| d.files).sum::<usize>() + dirs.1;
+        }
+        status.capacity.drives = status
+            .drives
+            .len()
+            .max(lock_or_recover(&self.reader).drive_count());
+        status
     }
 
     async fn poll_mining_info(&self) {
@@ -1009,6 +1325,7 @@ impl Miner {
         match result {
             Ok(mining_info) => {
                 let mut state = lock_or_recover(&self.state);
+                lock_or_recover(&self.watchdog).feed();
                 state.first = false;
                 if state.outage {
                     error!("{: <80}", "outage resolved.");
@@ -1017,6 +1334,7 @@ impl Miner {
                 if mining_info.generation_signature != state.generation_signature {
                     if state.scanning && state.reader_task_count > 0 {
                         write_or_recover(&self.metrics).record_round_interrupted();
+                        state.record_round_for_estimate(false);
                     }
                     let interrupted = if self.submit_only_best {
                         state.take_interrupted_round()
@@ -1033,6 +1351,17 @@ impl Miner {
                     let mut reader = lock_or_recover(&self.reader);
                     state.reader_task_count = reader.drive_count();
                     state.round_bytes = reader.total_size;
+                    crate::systemd::status(&format!(
+                        "height {}, {:.2} TiB on {} drive(s){}",
+                        state.height,
+                        tib(state.round_bytes),
+                        state.reader_task_count,
+                        if state.last_round_ms > 0 {
+                            format!(", last round {:.1}s", state.last_round_ms as f64 / 1000.0)
+                        } else {
+                            String::new()
+                        }
+                    ));
                     if state.reader_task_count == 0 {
                         warn!("no plots loaded, nothing to scan for this block");
                         state.scanning = false;
@@ -1056,6 +1385,7 @@ impl Miner {
             Err(e) => {
                 write_or_recover(&self.metrics).record_network_error();
                 let mut state = lock_or_recover(&self.state);
+                lock_or_recover(&self.watchdog).feed();
                 if state.first {
                     error!(
                         "{: <80}",
@@ -1088,6 +1418,12 @@ impl Miner {
             // Result from a previous block; nothing to do with it.
             return submissions;
         }
+
+        let best_hit = state
+            .round_best_hit
+            .entry(nonce_data.account_id)
+            .or_insert(u64::MAX);
+        *best_hit = (*best_hit).min(nonce_data.deadline);
 
         let deadline = nonce_data.deadline / nonce_data.base_target.max(1);
         let best_deadline = *state
@@ -1167,6 +1503,12 @@ impl Miner {
                     submissions.extend(state.best_submissions());
                 }
 
+                state.record_round_for_estimate(true);
+                state.last_round_speed_mibs = speed_mibs;
+                state.round_history.push_back((round_time_ms, speed_mibs));
+                while state.round_history.len() > ROUND_HISTORY {
+                    state.round_history.pop_front();
+                }
                 state.last_round_ms = round_time_ms;
                 state.round_started = Instant::now();
                 state.scanning = false;
@@ -1206,6 +1548,47 @@ impl Submission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_report_collects_then_reports_per_account() {
+        let mut state = State::new();
+        state.plotted_by_account = HashMap::from([(7u64, 4 * 1024 * 1024u64), (9u64, 4096u64)]);
+        state.reader_task_count = 2;
+        // Account 9 never produces a result, account 7 always does.
+        for _ in 0..3 {
+            state.round_best_hit = HashMap::from([(7u64, u64::MAX / (4 * 1024 * 1024))]);
+            state.record_round_for_estimate(true);
+        }
+        let report = capacity_report(&state);
+        assert!(
+            report.contains("Account 7: collecting (3 of 10 blocks), 1.00 TiB plotted"),
+            "{}",
+            report
+        );
+        for i in 0..20 {
+            state.round_best_hit = HashMap::from([(7u64, u64::MAX / (4 * 1024 * 1024))]);
+            state.record_round_for_estimate(i % 2 == 0);
+        }
+        let report = capacity_report(&state);
+        let line = report.lines().find(|l| l.contains("Account 7:")).unwrap();
+        assert!(line.contains(" TiB of 1.00 TiB plotted ("), "{}", line);
+        assert!(line.contains("over 23 blocks"), "{}", line);
+        assert!(line.contains("complete rounds only:"), "{}", line);
+        let line9 = report.lines().find(|l| l.contains("Account 9:")).unwrap();
+        assert!(line9.contains("collecting (0 of 10 blocks)"), "{}", line9);
+        assert_eq!(state.estimator.blocks_without_result(9), 23);
+        // A block with no drives taking part records nothing.
+        state.reader_task_count = 0;
+        state.record_round_for_estimate(true);
+        assert_eq!(state.estimator.blocks(7), 23);
+    }
+
+    #[test]
+    fn display_url_hides_credentials() {
+        let u =
+            url::Url::parse("https://user:secret@pool.example.com:8080/burst?key=abc#x").unwrap();
+        assert_eq!(display_url(&u), "https://pool.example.com:8080/burst");
+    }
 
     fn placeholder_map(entries: &[(&str, &str, u64)]) -> DriveMap {
         let mut map: HashMap<String, Vec<Mutex<Plot>>> = HashMap::new();

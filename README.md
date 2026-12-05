@@ -200,8 +200,25 @@ Notes:
 Pools do not know your plot size; they *estimate* capacity from the quality
 of the deadlines you submit over the last few hundred blocks. Every block
 without a submission, and every block where only part of the farm was
-scanned, lowers that estimate. The things that cause it, in order of
-likelihood:
+scanned, lowers that estimate.
+
+**First check what your deadlines actually prove.** The miner makes the same
+estimate itself, from the best deadline it found in each block, and reports
+it per account in the 5-minute metrics summary, on the GUI's *Pool can see*
+tile and on the status endpoint:
+
+```
+Effective capacity (from the best deadline of up to 360 blocks; what a pool can infer):
+  Account 10282355196851764065: 86.40 TiB of 88.20 TiB plotted (98%), 90% range 79.00-93.80 TiB over 360 blocks
+```
+
+One block is a single random draw, so the figure needs about a day (360
+blocks) to settle within roughly ±5 %, the same as a pool's. If it is close
+to your plotted size but the pool shows much less, the deadlines are lost
+between the miner and the pool (network, pool, target deadline); if it is
+already low here, it is one of the causes below. When rounds are cut short
+by the next block, a second figure for complete rounds only shows how much
+the slow rounds cost. The causes, in order of likelihood:
 
 1. **Rounds taking longer than a block (about 240 s).** Watch the
    `round finished: roundtime=…` line and the warning the miner prints when
@@ -217,13 +234,13 @@ likelihood:
    drive is producing read errors, how long each drive took for its last
    round and which one was slowest: the round cannot finish before the
    slowest bay does, so that is the one to look at.
+3. **Plots skipped or rejected.** Fixed in 2.1.0 (wrong nonce for every
+   scoop but 0, direct I/O alignment, rounds that never completed). A plot
+   the miner cannot load is logged at start-up with the reason.
 4. **Good deadlines arriving late.** With `submit_only_best` the best
    deadline used to be sent only after the whole farm was scanned; a
    deadline shorter than the scan had already expired by then. Short
    deadlines are now sent immediately (`early_submit_deadline`).
-3. **Plots skipped or rejected.** Fixed in 2.1.0 (wrong nonce for every
-   scoop but 0, direct I/O alignment, rounds that never completed). A plot
-   the miner cannot load is logged at start-up with the reason.
 
 ### Running as a service (systemd)
 
@@ -239,20 +256,55 @@ journalctl -u signum-miner -f
 ```
 
 Every five minutes the miner logs a metrics summary (rounds, round time,
-submissions, data read, network errors) and a per-drive health report
-(read errors and consecutive failures), which is what to watch on a headless
-box.
+submissions, data read, network errors, effective capacity per account) and
+a per-drive health report (read errors and consecutive failures), which is
+what to watch on a headless box.
+
+The unit uses `Type=notify`: the miner tells systemd when it is ready,
+`systemctl status signum-miner` shows the current block, capacity and last
+round time, and a watchdog restarts the miner if its main loop stops making
+progress for two minutes. `systemctl stop` (SIGTERM) shuts it down cleanly.
+
+### Monitoring a headless miner (status endpoint)
+
+Set `status_listen` in `config.yaml` and the miner serves read-only status
+over HTTP:
+
+```yaml
+status_listen: '0.0.0.0:9100'   # whole network; '127.0.0.1:9100' for this machine only
+```
+
+| Path       | Content |
+|------------|---------|
+| `/status`  | JSON: pool, block, capacity and effective capacity per account, recent round times, submissions, per-drive health, plot directories |
+| `/metrics` | the same in Prometheus format (`signum_miner_effective_bytes`, `signum_miner_round_seconds`, `signum_miner_drive_healthy`, …) |
+| `/health`  | `200 ok`, or `503` with the reason (pool unreachable, no plots, a drive failing) for uptime monitors |
+
+```bash
+curl http://pi5.local:9100/health
+curl -s http://pi5.local:9100/status | jq .capacity
+```
+
+It never exposes passphrases or extra headers, and the pool URL is shown
+without credentials. Put it on the LAN interface only; it has no
+authentication.
 
 ### GUI helper
 
-`miner_ui.py` is a desktop control panel for the miner, in Signum colours:
+`miner_ui.py` is a desktop control panel for the miner, in Signum colours.
+It runs the miner on the same computer, or watches one that runs elsewhere:
+type the Pi's status address (`pi5.local:9100`, see `status_listen` above)
+next to *Watch a miner at* on the dashboard and press *Connect*, and the
+whole dashboard follows the headless miner.
 
 ![Dashboard](docs/ui-dashboard.png)
 
-- **Dashboard** – live status parsed from the miner output: block and scoop,
-  round time and read speed, capacity and unreadable plots, best deadline of
-  the current block, accepted submissions, pool state, the 5-minute metrics
-  and disk health reports.
+- **Dashboard** – block and scoop, round time and read speed, capacity and
+  unreadable plots, best deadline of the current block, accepted
+  submissions, pool state, and **Pool can see**: the effective capacity your
+  deadlines prove, as a share of what is plotted (green from 90 %). With
+  `status_listen` set it is fed live from the status endpoint; otherwise it
+  is parsed from the miner output and its 5-minute report.
 - **Config** – a settings editor grouped into pool/plots, performance, mining
   and logging. Saving keeps the comments and order of your `config.yaml`;
   *Validate* runs `signum-miner --check` on what is on screen before you
@@ -262,7 +314,8 @@ box.
   OpenCL GPU detected from `signum-plotter --list-devices`, with a progress
   bar, rate, ETA and a benchmark mode. The next free nonce is worked out from
   the plots already in the directory, so plots never overlap.
-- **Logs** – the miner output with level colouring and a level filter.
+- **Logs** – the miner output with level colouring, a level filter, a
+  search box and *Save…* to keep a copy for a bug report.
 
 The dashboard keeps a chart of the last 120 round times, lists every drive
 with its file count, size, bus type and health (error rate, last round time
@@ -278,7 +331,12 @@ python3 miner_ui.py --config /opt/signum-miner/config.yaml
 
 The UI looks for the `signum-miner` binary next to `miner_ui.py`, then in
 `target/release` and `target/debug`, then on `PATH`. It needs Python 3.9+
-with Tk (`sudo apt-get install python3-tk` on Debian/Raspberry Pi OS).
+with Tk (`sudo apt-get install python3-tk` on Debian/Raspberry Pi OS;
+`python3-pil.imagetk` as well if Pillow comes from apt rather than pip).
+
+Watching the Pi from another computer:
+
+![Remote](docs/ui-remote.png)
 
 ![Config](docs/ui-config.png)
 

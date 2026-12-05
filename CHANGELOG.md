@@ -2,6 +2,36 @@
 
 ## 2.1.0
 
+### Added (monitoring)
+
+- **Effective capacity**: the miner estimates, per account, the capacity its
+  own deadlines prove (the same inference a pool makes) from the best hit of
+  each of the last 360 blocks, with a 90 % range, and a second figure from
+  complete rounds only. It is in the 5-minute metrics report, on the status
+  endpoint and on the GUI's new *Pool can see* tile, and tells apart "the
+  plots are not being read" from "the deadlines get lost on the way".
+- `status_listen`: a read-only HTTP endpoint with `/status` (JSON),
+  `/metrics` (Prometheus) and `/health` (200/503 with the reason). No
+  secrets are exposed; the pool URL is shown without credentials.
+- systemd integration without extra dependencies: `Type=notify` readiness,
+  the current block and capacity in `systemctl status`, a watchdog fed from
+  the mining-info loop (restarts a deadlocked or stuck miner), and a clean
+  shutdown on SIGTERM. The shipped unit uses all of it.
+- GUI: watch a miner on another computer (headless Pi) by its status
+  address; the dashboard uses the endpoint live whenever the local config
+  has `status_listen`; *Pool can see* tile; log search and *Save…*; the
+  status endpoint in the settings editor.
+
+### Fixed (monitoring)
+
+- The average round time in the metrics report started from zero and was
+  far too low for the first few dozen rounds.
+- The GUI read an unquoted `logfile_log_level: off` as "false" (YAML 1.1)
+  and saving the settings then turned file logging back on at the default
+  level.
+- The GUI logo was missing when Pillow came from apt without
+  `python3-pil.imagetk`; it now falls back to Tk's own PNG support.
+
 ### Fixed
 
 - **Wrong nonces were submitted for every scoop other than 0.** A change in

@@ -1,0 +1,149 @@
+{
+  "version": "2.1.0",
+  "backend": "AVX2",
+  "uptime_secs": 13,
+  "pool": {
+    "url": "http://127.0.0.1:18200/",
+    "state": "connected"
+  },
+  "block": {
+    "height": 1000252,
+    "scoop": 1852,
+    "base_target": 45000000000000,
+    "target_deadline": null,
+    "age_secs": 0,
+    "scanning": false,
+    "drives_done": 1,
+    "drives_total": 1
+  },
+  "capacity": {
+    "plotted_nonces": 4104,
+    "plotted_tib": 0.0009784698486328125,
+    "plot_files": 2,
+    "drives": 1,
+    "plots_unreadable": 0,
+    "accounts": [
+      {
+        "account_id": 1234567890123456789,
+        "plotted_tib": 0.0009765625,
+        "effective_tib": 0.0007603622803168404,
+        "effective_low_tib": 0.00041345390055451376,
+        "effective_high_tib": 0.001107270660079167,
+        "complete_rounds_tib": 0.0007603622803168404,
+        "blocks": 13,
+        "blocks_without_result": 0,
+        "best_deadline": 99
+      },
+      {
+        "account_id": 10282355196851764065,
+        "plotted_tib": 1.9073486328125e-6,
+        "effective_tib": 1.3709317273814715e-6,
+        "effective_low_tib": 7.454565866202831e-7,
+        "effective_high_tib": 1.99640686814266e-6,
+        "complete_rounds_tib": 1.3709317273814715e-6,
+        "blocks": 13,
+        "blocks_without_result": 0,
+        "best_deadline": 175693
+      }
+    ]
+  },
+  "rounds": {
+    "completed": 13,
+    "interrupted": 0,
+    "last_ms": 1,
+    "last_speed_mibs": 250.48828125,
+    "avg_ms": 1.0,
+    "max_ms": 1,
+    "history": [
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ],
+      [
+        1,
+        250.48828125
+      ]
+    ]
+  },
+  "submissions": {
+    "total": 26,
+    "accepted": 26,
+    "failed": 0,
+    "last_accepted": {
+      "account_id": 10282355196851764065,
+      "nonce": 7,
+      "deadline": 175693,
+      "at": 1796508397
+    }
+  },
+  "errors": {
+    "io": 0,
+    "network": 0
+  },
+  "drives": [
+    {
+      "id": "fe00",
+      "status": "healthy",
+      "reads": 26,
+      "failed_reads": 0,
+      "consecutive_errors": 0,
+      "last_round_ms": 1,
+      "last_speed_mibs": 250.48828125,
+      "slowest_round_ms": 1
+    }
+  ],
+  "dirs": [
+    {
+      "path": "/mnt/bay1/plots",
+      "files": 2,
+      "nonces": 4104,
+      "bus": "",
+      "direct_io": false,
+      "readable": true
+    }
+  ]
+}

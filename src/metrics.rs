@@ -39,6 +39,8 @@ pub struct MinerMetrics {
     pub rounds_interrupted: u64,
     /// Total bytes read
     pub total_bytes_read: u64,
+    /// Last accepted submission: (account, nonce, deadline, unix seconds).
+    pub last_accepted: Option<(u64, u64, u64, u64)>,
 }
 
 #[allow(dead_code)]
@@ -61,6 +63,7 @@ impl MinerMetrics {
             max_round_time_ms: 0,
             rounds_interrupted: 0,
             total_bytes_read: 0,
+            last_accepted: None,
         }
     }
 
@@ -80,9 +83,19 @@ impl MinerMetrics {
 
     /// Record a successful submission
     pub fn record_submission_success(&mut self, account_id: u64, deadline: u64) {
+        self.record_accepted(account_id, 0, deadline);
+    }
+
+    /// Record an accepted submission with its nonce.
+    pub fn record_accepted(&mut self, account_id: u64, nonce: u64, deadline: u64) {
         self.total_submissions += 1;
         self.successful_submissions += 1;
         self.last_submission = Some(Instant::now());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_accepted = Some((account_id, nonce, deadline, now));
 
         // Update best deadline for account
         let current_best = self.best_deadlines.entry(account_id).or_insert(u64::MAX);
@@ -101,10 +114,14 @@ impl MinerMetrics {
     pub fn record_round_complete(&mut self, duration_ms: i64) {
         self.rounds_completed += 1;
 
-        // Update average round time using exponential moving average
+        // Exponential moving average, seeded with the first round (starting
+        // from 0 made the average far too low for the first few dozen rounds).
         let alpha = 0.1; // Smoothing factor
-        self.avg_round_time_ms =
-            alpha * duration_ms as f64 + (1.0 - alpha) * self.avg_round_time_ms;
+        self.avg_round_time_ms = if self.rounds_completed == 1 {
+            duration_ms as f64
+        } else {
+            alpha * duration_ms as f64 + (1.0 - alpha) * self.avg_round_time_ms
+        };
         self.max_round_time_ms = self.max_round_time_ms.max(duration_ms.max(0) as u64);
     }
 
@@ -405,6 +422,10 @@ impl DiskHealthMonitor {
         summary
     }
 
+    pub fn drives(&self) -> impl Iterator<Item = &DiskHealthInfo> {
+        self.drives.values()
+    }
+
     /// Check if any drive is unhealthy
     pub fn has_unhealthy_drives(&self) -> bool {
         self.drives.values().any(|info| !info.is_healthy())
@@ -421,4 +442,19 @@ pub type SharedDiskHealth = Arc<RwLock<DiskHealthMonitor>>;
 
 pub fn new_shared_disk_health() -> SharedDiskHealth {
     Arc::new(RwLock::new(DiskHealthMonitor::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn average_round_time_starts_from_the_first_round() {
+        let mut m = MinerMetrics::new();
+        m.record_round_complete(60_000);
+        assert_eq!(m.avg_round_time_ms, 60_000.0);
+        m.record_round_complete(70_000);
+        assert!((m.avg_round_time_ms - 61_000.0).abs() < 1e-6);
+        assert_eq!(m.max_round_time_ms, 70_000);
+    }
 }

@@ -10,6 +10,10 @@
 #   sudo systemctl enable --now signum-miner
 #   journalctl -u signum-miner -f
 #
+# Monitoring: set `status_listen: '0.0.0.0:9100'` in config.yaml to watch
+# this miner from the GUI on another computer (Dashboard > "Watch a miner
+# at") or to scrape http://<pi>:9100/metrics with Prometheus.
+#
 # The plot directories must be readable by the `signum` user.  For USB bays
 # that are mounted via /etc/fstab, list the mount points in RequiresMountsFor
 # so the miner only starts once they are mounted.
@@ -23,7 +27,15 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# The miner tells systemd when it is ready (sd_notify), shows the current
+# block and capacity in `systemctl status`, and feeds a watchdog from its
+# mining-info loop: if that loop stops (deadlock, stuck runtime) for
+# WatchdogSec, systemd restarts the miner.
+Type=notify
+NotifyAccess=main
+WatchdogSec=120
+TimeoutStartSec=300
+TimeoutStopSec=30
 User=signum
 Group=signum
 WorkingDirectory=/opt/signum-miner

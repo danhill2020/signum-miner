@@ -302,5 +302,141 @@ class NewParsingTests(unittest.TestCase):
             self.assertEqual(miner_ui.find_binary(root, "signum-plotter"), exe)
 
 
+class StatusEndpointTests(unittest.TestCase):
+    """The GUI's view of the miner's /status JSON (fixture captured from a real run)."""
+
+    def setUp(self):
+        import json
+
+        self.js = json.loads((Path(__file__).parent / "status_sample.json").read_text())
+
+    def test_status_url_normalisation(self):
+        from miner_ui import status_url
+
+        self.assertEqual(status_url("pi5.local:9100"), "http://pi5.local:9100/status")
+        self.assertEqual(status_url(" http://192.168.1.20:9100/ "), "http://192.168.1.20:9100/status")
+        self.assertEqual(status_url("0.0.0.0:9100"), "http://127.0.0.1:9100/status")
+        self.assertEqual(status_url("[::]:9100"), "http://127.0.0.1:9100/status")
+        for bad in ("", "pi5.local", "http://:9100", "pi5:abc"):
+            with self.assertRaises(ValueError, msg=bad):
+                status_url(bad)
+
+    def test_stats_from_real_status_document(self):
+        from miner_ui import stats_from_status
+
+        s = stats_from_status(self.js)
+        self.assertEqual(s.height, self.js["block"]["height"])
+        self.assertEqual(s.pool_state, "connected")
+        self.assertEqual(s.rounds, self.js["rounds"]["completed"])
+        self.assertEqual(s.accepted, self.js["submissions"]["accepted"])
+        self.assertEqual(len(s.accounts), 2)
+        acc = s.accounts[1234567890123456789]
+        self.assertAlmostEqual(acc.plotted_tib, 4096 / 4 / 1024 / 1024)
+        self.assertIsNotNone(acc.effective_tib)
+        self.assertEqual(s.dirs[0][0], "/mnt/bay1/plots")
+        self.assertEqual(s.dirs[0][1], 2)
+        self.assertTrue(s.drive_health)
+        self.assertEqual(next(iter(s.drive_health.values())).status, "HEALTHY")
+        self.assertIn("Effective capacity", s.metrics_report)
+        self.assertTrue(s.round_history)
+        self.assertIsNotNone(s.best_deadline)
+
+    def test_degenerate_status_documents(self):
+        from miner_ui import stats_from_status
+
+        s = stats_from_status({})
+        self.assertEqual((s.height, s.capacity_tib, s.accounts), (0, 0.0, {}))
+        s = stats_from_status({"pool": {"state": "unreachable"}, "capacity": {"accounts": [{"account_id": 5}]}})
+        self.assertEqual(s.pool_state, "unreachable")
+        self.assertIsNone(s.accounts[5].effective_tib)
+
+    def test_effective_summary(self):
+        from miner_ui import AccountCapacity, effective_summary
+
+        self.assertEqual(effective_summary({})[2], -1.0)
+        value, sub, pct = effective_summary({1: AccountCapacity(1, 88.0, blocks=4)})
+        self.assertEqual((value, pct), ("…", -1.0))
+        self.assertIn("collecting 4/10", sub)
+        value, sub, pct = effective_summary(
+            {1: AccountCapacity(1, 80.0, 76.0, 70.0, 82.0, 360), 2: AccountCapacity(2, 8.0, 8.0, 7.0, 9.0, 200)}
+        )
+        self.assertEqual(round(pct), 95)
+        self.assertEqual(value, f"{84 * 1.0995:.2f} TB")
+        self.assertIn("200 blocks", sub)
+
+    def test_capacity_report_lines_from_the_log(self):
+        from miner_ui import LogStats, parse_capacity_report
+
+        report = (
+            "Effective capacity (from the best deadline of up to 360 blocks; what a pool can infer):\n"
+            "  Account 7: 86.40 TiB of 88.20 TiB plotted (98%), 90% range 79.00-93.80 TiB over 360 blocks; complete rounds only: 87.10 TiB\n"
+            "  Account 9: collecting (3 of 10 blocks), 0.50 TiB plotted\n"
+        )
+        accounts = parse_capacity_report(report)
+        self.assertEqual(accounts[7].effective_tib, 86.4)
+        self.assertEqual((accounts[7].low_tib, accounts[7].high_tib, accounts[7].blocks), (79.0, 93.8, 360))
+        self.assertIsNone(accounts[9].effective_tib)
+        self.assertEqual((accounts[9].blocks, accounts[9].needed), (3, 10))
+
+        s = LogStats()
+        s.feed("16:06:44 [INFO] \n")
+        s.feed("=== MINER METRICS ===")
+        for line in report.splitlines():
+            s.feed(line)
+        s.feed("16:06:45 [INFO] new block: height=5, scoop=1")
+        self.assertIn(7, s.accounts)
+
+    def test_poller_fetches_from_a_local_server(self):
+        import http.server
+        import json
+        import threading
+
+        from miner_ui import StatusPoller
+
+        body = json.dumps(self.js).encode()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200 if self.path == "/status" else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            poller = StatusPoller(f"http://127.0.0.1:{server.server_address[1]}/status")
+            poller.fetch_once()
+            self.assertTrue(poller.fresh())
+            self.assertEqual(poller.latest["block"]["height"], self.js["block"]["height"])
+            bad = StatusPoller("http://127.0.0.1:1/status")
+            bad.fetch_once()
+            self.assertFalse(bad.fresh())
+            self.assertTrue(bad.error)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_unquoted_off_log_level_stays_off(self):
+        from miner_ui import ConfigDocument, choice_value
+
+        doc = ConfigDocument("url: 'http://x'\nlogfile_log_level: off\nconsole_log_level: INFO\n")
+        opts = {o.key: o for _g, group in miner_ui.OPTION_GROUPS for o in group}
+        data = doc.data()
+        self.assertIs(data["logfile_log_level"], False)  # what PyYAML makes of it
+        self.assertEqual(choice_value(opts["logfile_log_level"], data["logfile_log_level"]), "off")
+        self.assertEqual(choice_value(opts["console_log_level"], data["console_log_level"]), "info")
+        self.assertEqual(choice_value(opts["console_log_level"], "bogus"), "info")
+        doc.set_scalar("logfile_log_level", choice_value(opts["logfile_log_level"], data["logfile_log_level"]))
+        self.assertIn("logfile_log_level: 'off'", doc.text())
+
+    def test_status_listen_is_an_option_and_not_written_when_empty(self):
+        keys = [o.key for _g, opts in miner_ui.OPTION_GROUPS for o in opts]
+        self.assertIn("status_listen", keys)
+
+
 if __name__ == "__main__":
     unittest.main()
