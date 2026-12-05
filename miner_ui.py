@@ -31,6 +31,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -266,6 +268,20 @@ class Option:
     default: object = None
 
 
+def choice_value(opt: "Option", value) -> str:
+    """The menu entry for a choice option's YAML value.
+
+    YAML 1.1 (PyYAML) reads an unquoted `off` as the boolean False, so a
+    hand-written `logfile_log_level: off` must still show (and save) as "off"
+    rather than "false", which the miner would ignore and fall back to its
+    default level.
+    """
+    if isinstance(value, bool):
+        value = "on" if value else "off"
+    text = str(value).lower()
+    return text if text in opt.choices else str(opt.default)
+
+
 OPTION_GROUPS: list[tuple[str, list[Option]]] = [
     (
         "Pool and plots",
@@ -314,8 +330,15 @@ OPTION_GROUPS: list[tuple[str, list[Option]]] = [
         ],
     ),
     (
-        "Logging",
+        "Logging and monitoring",
         [
+            Option(
+                "status_listen",
+                "Status endpoint",
+                "str",
+                "e.g. 0.0.0.0:9100 to watch this miner from the GUI on another PC; empty = off",
+                default="",
+            ),
             Option("console_log_level", "Console level", "choice", choices=("off", "error", "warn", "info", "debug", "trace"), default="info"),
             Option("logfile_log_level", "Log file level", "choice", choices=("off", "error", "warn", "info", "debug", "trace"), default="warn"),
             Option("logfile_max_count", "Log files to keep", "int", default=10),
@@ -355,6 +378,10 @@ DRIVE_HEALTH_RE = re.compile(
     r"Drive (\S+): (\S+) (HEALTHY|WARNING|CRITICAL) \(errors: (\d+)/(\d+), rate: ([\d.]+)%, consecutive: (\d+)"
     r"(?:; last round ([\d.]+)s at ([\d.]+) MiB/s, slowest ([\d.]+)s)?"
 )
+EFFECTIVE_RE = re.compile(
+    r"Account (\d+): ([\d.]+) TiB of ([\d.]+) TiB plotted \((\d+)%\), 90% range ([\d.]+)-([\d.]+) TiB over (\d+) blocks"
+)
+COLLECTING_RE = re.compile(r"Account (\d+): collecting \((\d+) of (\d+) blocks\), ([\d.]+) TiB plotted")
 METRICS_START = "=== MINER METRICS ==="
 HEALTH_START = "=== DISK HEALTH ==="
 ROUND_HISTORY = 120
@@ -393,6 +420,39 @@ class DriveHealth:
 
 
 @dataclass
+class AccountCapacity:
+    """Effective capacity of one account as inferred from its deadlines."""
+
+    account: int
+    plotted_tib: float
+    effective_tib: Optional[float] = None
+    low_tib: Optional[float] = None
+    high_tib: Optional[float] = None
+    blocks: int = 0
+    needed: int = 10
+
+
+def parse_capacity_report(text: str) -> dict:
+    """Effective-capacity lines of the miner's metrics report -> {account: AccountCapacity}."""
+    out = {}
+    for line in text.splitlines():
+        if m := EFFECTIVE_RE.search(line):
+            acc = int(m.group(1))
+            out[acc] = AccountCapacity(
+                account=acc,
+                plotted_tib=float(m.group(3)),
+                effective_tib=float(m.group(2)),
+                low_tib=float(m.group(5)),
+                high_tib=float(m.group(6)),
+                blocks=int(m.group(7)),
+            )
+        elif m := COLLECTING_RE.search(line):
+            acc = int(m.group(1))
+            out[acc] = AccountCapacity(account=acc, plotted_tib=float(m.group(4)), blocks=int(m.group(2)), needed=int(m.group(3)))
+    return out
+
+
+@dataclass
 class LogStats:
     version: str = ""
     backend: str = ""
@@ -421,6 +481,9 @@ class LogStats:
     metrics_report: str = ""
     health_report: str = ""
     drive_health: dict = field(default_factory=dict)
+    accounts: dict = field(default_factory=dict)  # account -> AccountCapacity
+    uptime_secs: Optional[int] = None
+    pool_url: str = ""
     _capture: Optional[str] = None
     _capture_lines: list = field(default_factory=list)
 
@@ -509,6 +572,9 @@ class LogStats:
         body = "\n".join(l for l in self._capture_lines if l)
         if self._capture == "metrics":
             self.metrics_report = body
+            accounts = parse_capacity_report(body)
+            if accounts:
+                self.accounts = accounts
         elif self._capture == "health":
             self.health_report = body
         self._capture, self._capture_lines = None, []
@@ -516,6 +582,168 @@ class LogStats:
     def flush(self) -> None:
         if self._capture:
             self._finish_capture()
+
+
+def status_url(address: str) -> str:
+    """What the user typed (host:port, a URL, 0.0.0.0:port) -> the /status URL."""
+    a = address.strip()
+    if not a:
+        raise ValueError("enter the miner's status address, e.g. pi5.local:9100")
+    if "://" not in a:
+        a = "http://" + a
+    scheme, rest = a.split("://", 1)
+    hostport, _, _path = rest.partition("/")
+    if not hostport:
+        raise ValueError(f"no host in '{address}'")
+    host, sep, port = hostport.rpartition(":")
+    if not sep or not port.isdigit():
+        raise ValueError(f"'{address}' needs a port, e.g. {hostport}:9100")
+    if not host:
+        raise ValueError(f"no host in '{address}'")
+    if host in ("0.0.0.0", "[::]", "::"):
+        # The miner listens on every interface; reach it on this machine.
+        host = "127.0.0.1"
+    return f"{scheme}://{host}:{port}/status"
+
+
+def stats_from_status(js: dict) -> "LogStats":
+    """Map the miner's /status JSON onto the fields the dashboard shows."""
+    s = LogStats()
+    s.version = js.get("version", "")
+    s.backend = js.get("backend", "")
+    s.uptime_secs = js.get("uptime_secs")
+    pool = js.get("pool") or {}
+    s.pool_state = pool.get("state", "waiting")
+    s.pool_url = pool.get("url", "")
+    block = js.get("block") or {}
+    s.height = block.get("height") or 0
+    s.scoop = block.get("scoop") or 0
+    if block.get("age_secs") is not None:
+        s.block_started = time.time() - block["age_secs"]
+    cap = js.get("capacity") or {}
+    s.capacity_tib = cap.get("plotted_tib") or 0.0
+    s.drives = cap.get("drives") or 0
+    s.unreadable = cap.get("plots_unreadable") or 0
+    best = None
+    for a in cap.get("accounts") or []:
+        acc = AccountCapacity(
+            account=a["account_id"],
+            plotted_tib=a.get("plotted_tib") or 0.0,
+            effective_tib=a.get("effective_tib"),
+            low_tib=a.get("effective_low_tib"),
+            high_tib=a.get("effective_high_tib"),
+            blocks=a.get("blocks") or 0,
+        )
+        s.accounts[acc.account] = acc
+        d = a.get("best_deadline")
+        if d is not None and (best is None or d < best):
+            best = d
+    s.best_deadline, s.best_deadline_height = best, s.height
+    rounds = js.get("rounds") or {}
+    s.rounds = rounds.get("completed") or 0
+    s.interrupted = rounds.get("interrupted") or 0
+    s.last_round_ms = rounds.get("last_ms") or 0
+    s.last_speed = rounds.get("last_speed_mibs") or 0.0
+    s.round_history = [(int(ms), float(speed)) for ms, speed in rounds.get("history") or []][-ROUND_HISTORY:]
+    subs = js.get("submissions") or {}
+    s.accepted = subs.get("accepted") or 0
+    s.rejected = subs.get("failed") or 0
+    last = subs.get("last_accepted")
+    if last:
+        s.last_accepted = f"{format_deadline(last['deadline'])} (nonce {last['nonce']})"
+    errors = js.get("errors") or {}
+    s.errors = (errors.get("io") or 0) + (errors.get("network") or 0)
+    for d in js.get("drives") or []:
+        reads = d.get("reads") or 0
+        failed = d.get("failed_reads") or 0
+        s.drive_health[d["id"]] = DriveHealth(
+            drive=d["id"],
+            status=(d.get("status") or "healthy").upper(),
+            failed=failed,
+            total=reads,
+            rate=failed * 100.0 / reads if reads else 0.0,
+            consecutive=d.get("consecutive_errors") or 0,
+            last_round_s=(d.get("last_round_ms") or 0) / 1000,
+            speed=d.get("last_speed_mibs") or 0.0,
+            slowest_s=(d.get("slowest_round_ms") or 0) / 1000,
+        )
+    for d in js.get("dirs") or []:
+        bus = f"({d['bus']})" if d.get("bus") else ""
+        if not d.get("readable", True):
+            bus = (bus + " unreadable").strip()
+        s.dirs.append((d["path"], d.get("files") or 0, (d.get("nonces") or 0) / 4 / 1024 / 1024, bus))
+
+    lines = []
+    if s.uptime_secs is not None:
+        lines.append(f"Uptime: {format_deadline(s.uptime_secs)}")
+    if s.pool_url:
+        lines.append(f"Pool: {s.pool_url} ({s.pool_state})")
+    if rounds.get("avg_ms") is not None:
+        lines.append(f"Rounds: {s.rounds} completed, {s.interrupted} interrupted; avg {rounds['avg_ms'] / 1000:.1f}s, max {(rounds.get('max_ms') or 0) / 1000:.1f}s")
+    lines.append(f"Submissions: {s.accepted} accepted, {s.rejected} failed")
+    lines.append(f"Errors: {errors.get('io') or 0} I/O, {errors.get('network') or 0} network")
+    if s.accounts:
+        lines.append("Effective capacity (best deadlines of up to 360 blocks):")
+        for a in s.accounts.values():
+            if a.effective_tib is None:
+                lines.append(f"  {a.account}: collecting ({a.blocks} of 10 blocks), {fmt_tib(a.plotted_tib)} plotted")
+            else:
+                pct = a.effective_tib / a.plotted_tib * 100 if a.plotted_tib else 0
+                lines.append(f"  {a.account}: {fmt_tib(a.effective_tib)} of {fmt_tib(a.plotted_tib)} ({pct:.0f}%)")
+                lines.append(f"      90% range {fmt_tib(a.low_tib or 0)} - {fmt_tib(a.high_tib or 0)}, {a.blocks} blocks")
+    s.metrics_report = "\n".join(lines)
+    return s
+
+
+def effective_summary(accounts: dict) -> tuple[str, str, float]:
+    """(value, sub-line, percent of plotted) for the effective-capacity tile; percent -1 = unknown."""
+    if not accounts:
+        return "–", "after 10 blocks", -1.0
+    ready = [a for a in accounts.values() if a.effective_tib is not None]
+    if not ready:
+        a = max(accounts.values(), key=lambda a: a.blocks)
+        return "…", f"collecting {a.blocks}/{a.needed} blocks", -1.0
+    eff = sum(a.effective_tib for a in ready)
+    plotted = sum(a.plotted_tib for a in ready)
+    pct = eff / plotted * 100 if plotted else 0.0
+    blocks = min(a.blocks for a in ready)
+    value = f"{eff * 1.0995:.2f} TB" if eff >= 1 else f"{eff * 1024:.1f} GiB"
+    return value, f"{pct:.0f}% of plotted · {blocks} blocks", pct
+
+
+class StatusPoller(threading.Thread):
+    """Fetches a miner's /status JSON every few seconds in the background."""
+
+    def __init__(self, url: str, interval: float = 2.0):
+        super().__init__(daemon=True)
+        self.url = url
+        self.interval = interval
+        self.latest: Optional[dict] = None
+        self.latest_at = 0.0
+        self.error = ""
+        self._halt = threading.Event()
+        # A LAN address must not go through an HTTP proxy from the environment.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def fetch_once(self) -> None:
+        try:
+            with self._opener.open(self.url, timeout=3) as r:
+                self.latest = json.loads(r.read().decode("utf-8"))
+                self.latest_at = time.time()
+                self.error = ""
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.error = str(getattr(e, "reason", e))
+
+    def run(self) -> None:
+        while not self._halt.is_set():
+            self.fetch_once()
+            self._halt.wait(self.interval)
+
+    def stop(self) -> None:
+        self._halt.set()
+
+    def fresh(self, max_age: float = 10.0) -> bool:
+        return self.latest is not None and time.time() - self.latest_at < max_age
 
 
 # ---------------------------------------------------------------------------
@@ -646,6 +874,25 @@ FONT = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
 MONO = "Consolas" if os.name == "nt" else "DejaVu Sans Mono"
 
 
+def png_photo(img, size: int):
+    """A Tk PhotoImage of a Pillow image via PNG data (no PIL.ImageTk needed)."""
+    import base64
+    import io
+
+    buf = io.BytesIO()
+    img.resize((size, size)).save(buf, "PNG")
+    return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+
+
+def fmt_tib(tib: float) -> str:
+    """TiB for display, switching to GiB below 1 TiB."""
+    if tib >= 1:
+        return f"{tib:.2f} TiB"
+    if tib * 1024 >= 1:
+        return f"{tib * 1024:.2f} GiB"
+    return f"{tib * 1024 * 1024:.1f} MiB"
+
+
 class StatTile(ctk.CTkFrame if ctk else object):
     def __init__(self, master, title: str, value: str = "–", sub: str = "", accent: str = TEXT):
         super().__init__(master, corner_radius=12, fg_color=SURFACE, border_width=1, border_color=BORDER)
@@ -730,6 +977,12 @@ class MinerUI:
         self.autoscroll = tk.BooleanVar(value=True)
         self.option_vars: dict[str, object] = {}
         self.started_at: Optional[float] = None
+        # Status endpoint polling: of the local miner (when its config has
+        # status_listen) or of a miner on another machine.
+        self.poller: Optional[StatusPoller] = None
+        self.remote_address = tk.StringVar(value=self.settings.get("remote_address", ""))
+        self.remote_mode = False
+        self.log_search = tk.StringVar()
 
         self.plot_process: Optional[subprocess.Popen] = None
         self.plot_queue: "queue.Queue[str]" = queue.Queue()
@@ -747,20 +1000,29 @@ class MinerUI:
     # -- construction ----------------------------------------------------
     def _load_logo(self) -> None:
         self.logo = None
+        self._logo_photo = None
         if Image is None or not LOGO_PATH.exists():
             return
         try:
             img = Image.open(LOGO_PATH)
             img.size  # force load of the largest frame
             img = img.convert("RGBA")
-            self.logo = ctk.CTkImage(light_image=img, dark_image=img, size=(56, 56))
-            try:
-                from PIL import ImageTk
-
+        except Exception:
+            return
+        try:
+            from PIL import ImageTk
+        except ImportError:
+            ImageTk = None
+        try:
+            if ImageTk is not None:
+                self.logo = ctk.CTkImage(light_image=img, dark_image=img, size=(56, 56))
                 self._icon = ImageTk.PhotoImage(img.resize((64, 64)))
-                self.master.iconphoto(True, self._icon)
-            except Exception:
-                pass
+            else:
+                # Pillow without its Tk module (Debian / Raspberry Pi OS python3-pil
+                # without python3-pil.imagetk): let Tk decode PNG data itself.
+                self._logo_photo = png_photo(img, 56)
+                self._icon = png_photo(img, 64)
+            self.master.iconphoto(True, self._icon)
         except Exception:
             self.logo = None
 
@@ -781,6 +1043,8 @@ class MinerUI:
         brand.grid(row=0, column=0, sticky="ew", padx=18, pady=(22, 10))
         if self.logo:
             ctk.CTkLabel(brand, image=self.logo, text="").pack(side="left")
+        elif self._logo_photo is not None:
+            tk.Label(brand, image=self._logo_photo, bg=SURFACE, bd=0, highlightthickness=0).pack(side="left")
         txt = ctk.CTkFrame(brand, fg_color="transparent")
         txt.pack(side="left", padx=(10, 0))
         ctk.CTkLabel(txt, text="SIGNUM", font=(FONT, 20, "bold"), text_color=SIGNUM_GREEN).pack(anchor="w")
@@ -854,6 +1118,12 @@ class MinerUI:
         ctk.CTkLabel(head, text="Dashboard", font=(FONT, 22, "bold")).pack(side="left")
         self.head_sub = ctk.CTkLabel(head, text="", font=(FONT, 12), text_color=TEXT_MUTED)
         self.head_sub.pack(side="left", padx=14, pady=(6, 0))
+        self.remote_btn = self._muted_button(head, "Connect", self.toggle_remote, 96)
+        self.remote_btn.pack(side="right")
+        remote_entry = ctk.CTkEntry(head, textvariable=self.remote_address, width=190, placeholder_text="pi5.local:9100")
+        remote_entry.pack(side="right", padx=(6, 6))
+        remote_entry.bind("<Return>", lambda _e: self.toggle_remote())
+        ctk.CTkLabel(head, text="Watch a miner at", font=(FONT, 12), text_color=TEXT_MUTED).pack(side="right")
 
         self.tiles = {}
         specs = [
@@ -863,7 +1133,7 @@ class MinerUI:
             ("round", "Last round", "–", "", TEXT),
             ("deadline", "Best deadline", "–", "this block", SIGNUM_GREEN),
             ("accepted", "Accepted", "0", "submissions", TEXT),
-            ("pool", "Pool", "waiting", "", TEXT_MUTED),
+            ("effective", "Pool can see", "–", "after 10 blocks", TEXT),
             ("health", "Drives", "–", "", TEXT),
         ]
         for i, (key, title, value, sub, accent) in enumerate(specs):
@@ -879,7 +1149,7 @@ class MinerUI:
         panes.grid_columnconfigure((0, 1), weight=1, uniform="panes")
         panes.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(panes, text="Drives and plot directories", font=(FONT, 12, "bold"), text_color=TEXT_MUTED).grid(row=0, column=0, sticky="w", padx=6)
-        ctk.CTkLabel(panes, text="Miner metrics (every 5 min)", font=(FONT, 12, "bold"), text_color=TEXT_MUTED).grid(row=0, column=1, sticky="w", padx=6)
+        ctk.CTkLabel(panes, text="Miner metrics", font=(FONT, 12, "bold"), text_color=TEXT_MUTED).grid(row=0, column=1, sticky="w", padx=6)
         self.dirs_box = ctk.CTkTextbox(panes, font=(MONO, 11), state="disabled", wrap="none")
         self.dirs_box.grid(row=1, column=0, sticky="nsew", padx=5, pady=4)
         self.metrics_box = ctk.CTkTextbox(panes, font=(MONO, 11), state="disabled", wrap="none")
@@ -1005,7 +1275,11 @@ class MinerUI:
         head = ctk.CTkFrame(page, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         ctk.CTkLabel(head, text="Logs", font=(FONT, 22, "bold")).pack(side="left")
+        search = ctk.CTkEntry(head, textvariable=self.log_search, width=220, placeholder_text="search…")
+        search.pack(side="left", padx=(18, 0))
+        self.log_search.trace_add("write", lambda *_a: self._render_logs())
         self._muted_button(head, "Clear", self.clear_logs, 80).pack(side="right")
+        self._muted_button(head, "Save…", self.save_logs, 80).pack(side="right", padx=(6, 6))
         ctk.CTkSwitch(head, text="Follow", variable=self.autoscroll).pack(side="right", padx=12)
         ctk.CTkOptionMenu(head, values=["all", "info+", "warn+", "error"], variable=self.log_filter, width=100, command=lambda _v: self._render_logs()).pack(side="right", padx=6)
         ctk.CTkLabel(head, text="Show", text_color=TEXT_MUTED).pack(side="right")
@@ -1072,7 +1346,7 @@ class MinerUI:
                     var = tk.BooleanVar(value=bool(value))
                     ctk.CTkSwitch(self.options_frame, text="", variable=var, width=50).grid(row=row, column=1, sticky="w", pady=4)
                 elif opt.kind == "choice":
-                    var = tk.StringVar(value=str(value).lower())
+                    var = tk.StringVar(value=choice_value(opt, value))
                     ctk.CTkOptionMenu(self.options_frame, values=list(opt.choices), variable=var, width=140).grid(row=row, column=1, sticky="w", pady=4)
                 elif opt.kind in ("list", "map"):
                     box = ctk.CTkFrame(self.options_frame, fg_color="transparent")
@@ -1139,6 +1413,8 @@ class MinerUI:
             if key not in values:
                 continue
             value = values[key]
+            if opt.kind == "str" and value == "" and key not in self.doc.data():
+                continue
             if opt.kind == "list":
                 self.doc.set_list(key, value)
             elif opt.kind == "map":
@@ -1252,6 +1528,12 @@ class MinerUI:
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.set_status("Mining", SIGNUM_GREEN)
+        listen = str(self.config_data.get("status_listen") or "").strip()
+        if listen and not self.remote_mode:
+            try:
+                self._start_poller(status_url(listen))
+            except ValueError:
+                pass
         threading.Thread(target=self._pump_output, args=(self.process, self.log_queue), daemon=True).start()
         self.show_page("dashboard")
 
@@ -1278,12 +1560,61 @@ class MinerUI:
     def _miner_exited(self) -> None:
         code = self.process.poll() if self.process else None
         self.process = None
+        if not self.remote_mode:
+            self._stop_poller()
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         if code not in (None, 0, -15):
             self.set_status(f"Miner exited with status {code}", ERROR)
         else:
             self.set_status("Stopped", TEXT_MUTED)
+
+    # -- status endpoint -----------------------------------------------------
+    def _start_poller(self, url: str) -> None:
+        self._stop_poller()
+        self.poller = StatusPoller(url)
+        self.poller.start()
+
+    def _stop_poller(self) -> None:
+        if self.poller:
+            self.poller.stop()
+            self.poller = None
+
+    def toggle_remote(self) -> None:
+        """Watch (or stop watching) a miner that runs elsewhere, e.g. a headless Pi."""
+        if self.remote_mode:
+            self._stop_poller()
+            self.remote_mode = False
+            self.remote_btn.configure(text="Connect")
+            self.start_btn.configure(state="normal" if not self.process else "disabled")
+            self.stats = LogStats()
+            self.set_status("Idle", TEXT_MUTED)
+            return
+        if self.process and self.process.poll() is None:
+            messagebox.showinfo(APP_NAME, "Stop the miner on this computer first, then connect to the other one.")
+            return
+        try:
+            url = status_url(self.remote_address.get())
+        except ValueError as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        self._start_poller(url)
+        self.remote_mode = True
+        self.remote_btn.configure(text="Disconnect")
+        self.start_btn.configure(state="disabled")
+        self.set_status(f"Connecting to {url.split('://', 1)[1].split('/')[0]}…", WARN)
+        self.settings["remote_address"] = self.remote_address.get().strip()
+
+    def view_stats(self) -> LogStats:
+        """What the dashboard shows: the status endpoint when we have it, else the log."""
+        if self.poller and self.poller.fresh():
+            js = self.poller.latest
+            s = stats_from_status(js)
+            if not self.remote_mode:
+                # Log-only details the endpoint does not carry.
+                s.warnings, s.cpus = self.stats.warnings, self.stats.cpus
+            return s
+        return self.stats
 
     # -- plotter ---------------------------------------------------------
     def _refresh_plotter_defaults(self) -> None:
@@ -1503,11 +1834,31 @@ class MinerUI:
         self.master.after(250, self._tick)
 
     def _refresh_dashboard(self) -> None:
-        s = self.stats
-        running = self.process is not None and self.process.poll() is None
+        s = self.view_stats()
+        poller = self.poller
+        if self.remote_mode:
+            host = poller.url.split("://", 1)[1].split("/")[0] if poller else ""
+            running = bool(poller and poller.fresh())
+            if running:
+                self.set_status(f"Watching {host}", SIGNUM_GREEN)
+            elif poller and poller.error:
+                self.set_status(f"{host}: {poller.error}"[:60], ERROR)
+        else:
+            running = self.process is not None and self.process.poll() is None
+
+        pool_down = s.pool_state == "unreachable"
         if running:
-            up = int(time.time() - (self.started_at or time.time()))
-            self.tiles["status"].set("Mining", f"up {format_deadline(up)} · {s.backend or '…'}", SIGNUM_GREEN)
+            if s.uptime_secs is not None:
+                up = s.uptime_secs
+            else:
+                up = int(time.time() - (self.started_at or time.time()))
+            sub = ("remote · " if self.remote_mode else "") + f"up {format_deadline(up)}" + (f" · {s.backend}" if s.backend and not self.remote_mode else "")
+            if pool_down:
+                self.tiles["status"].set("Pool down", sub, ERROR)
+            else:
+                self.tiles["status"].set("Mining", sub, SIGNUM_GREEN)
+        elif self.remote_mode:
+            self.tiles["status"].set("No data", poller.error if poller and poller.error else "waiting for the miner", WARN)
         else:
             self.tiles["status"].set("Idle", f"v{s.version}" if s.version else "", TEXT_MUTED)
         if s.capacity_tib:
@@ -1516,21 +1867,33 @@ class MinerUI:
             if s.unreadable:
                 sub += f" · {s.unreadable} plot(s) unreadable"
             self.tiles["capacity"].set(cap, sub, WARN if s.unreadable else TEXT)
+        else:
+            self.tiles["capacity"].set("–", "no plots loaded", TEXT)
         if s.height:
-            age = int(time.time() - s.block_started)
+            age = int(time.time() - s.block_started) if s.block_started else 0
             self.tiles["block"].set(f"{s.height:,}", f"scoop {s.scoop} · {age}s ago")
+        else:
+            self.tiles["block"].set("–", "waiting for pool")
         if s.rounds:
             rt = s.last_round_ms / 1000
             accent = ERROR if rt > 180 else WARN if rt > 120 else TEXT
-            self.tiles["round"].set(f"{rt:.1f} s", f"{s.last_speed:.0f} MiB/s · {s.rounds} rounds", accent)
+            interrupted = f" · {s.interrupted} cut short" if s.interrupted else ""
+            self.tiles["round"].set(f"{rt:.1f} s", f"{s.last_speed:.0f} MiB/s · {s.rounds} rounds{interrupted}", accent)
+        else:
+            self.tiles["round"].set("–", "")
         if s.best_deadline is not None and s.best_deadline_height == s.height:
             self.tiles["deadline"].set(format_deadline(s.best_deadline), f"block {s.height:,}")
         elif s.height:
             self.tiles["deadline"].set("–", "scanning…")
+        else:
+            self.tiles["deadline"].set("–", "this block")
         rej = f" · {s.rejected} rejected" if s.rejected else ""
         self.tiles["accepted"].set(str(s.accepted), (s.last_accepted or "submissions") + rej, ERROR if s.rejected else TEXT)
-        pool_colour = {"connected": SIGNUM_GREEN, "unreachable": ERROR}.get(s.pool_state, TEXT_MUTED)
-        self.tiles["pool"].set(s.pool_state, f"{s.interrupted} interrupted rounds" if s.interrupted else "", pool_colour)
+        value, sub, pct = effective_summary(s.accounts)
+        if pct < 0 and not s.accounts and running and not (poller and poller.fresh()):
+            sub = "in the 5-minute report"
+        colour = TEXT if pct < 0 else SIGNUM_GREEN if pct >= 90 else WARN if pct >= 75 else ERROR
+        self.tiles["effective"].set(value, sub, colour)
         health = "ok"
         colour = SIGNUM_GREEN if running else TEXT_MUTED
         if any(d.status != "HEALTHY" for d in s.drive_health.values()):
@@ -1551,23 +1914,27 @@ class MinerUI:
         for d in s.dirs:
             lines.append(f"{d[1]:>4} files  {d[2]:7.3f} TiB  {d[0]}{('  ' + d[3]) if d[3] else ''}")
         self._set_text(self.dirs_box, "\n".join(lines) or "No plot directories reported yet.", readonly=True)
-        report = s.metrics_report or "The miner prints a metrics summary every 5 minutes."
+        report = s.metrics_report or "The miner prints a metrics summary every 5 minutes (live with status_listen)."
         self._set_text(self.metrics_box, report, readonly=True)
         if s.version:
-            self.head_sub.configure(text=f"signum-miner v{s.version}" + (f" · {s.backend} · {s.cpus} CPUs" if s.backend else ""))
+            where = f" · {self.poller.url.split('://', 1)[1].split('/')[0]}" if self.remote_mode and self.poller else ""
+            self.head_sub.configure(text=f"signum-miner v{s.version}" + (f" · {s.backend}" if s.backend else "") + (f" · {s.cpus} CPUs" if s.cpus else "") + where)
 
     # -- logs ------------------------------------------------------------
-    def _visible(self, level: str) -> bool:
+    def _visible(self, level: str, line: str = "") -> bool:
         f = self.log_filter.get()
         order = {"TRACE": 0, "DEBUG": 1, "INFO": 2, "WARN": 3, "ERROR": 4}
         threshold = {"all": 0, "info+": 2, "warn+": 3, "error": 4}[f]
-        return order.get(level, 2) >= threshold
+        if order.get(level, 2) < threshold:
+            return False
+        needle = self.log_search.get().strip().lower()
+        return not needle or needle in line.lower()
 
     def _append_logs(self, lines) -> None:
         inner = self.log_text._textbox
         self.log_text.configure(state="normal")
         for level, line in lines:
-            if not self._visible(level):
+            if not self._visible(level, line):
                 continue
             tag = "good" if "deadline accepted" in line or "round finished" in line else level
             inner.insert("end", compact_log_line(line) + "\n", tag)
@@ -1584,6 +1951,20 @@ class MinerUI:
     def clear_logs(self) -> None:
         self.log_lines.clear()
         self._render_logs()
+
+    def save_logs(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save miner log",
+            defaultextension=".log",
+            initialfile=time.strftime("signum-miner-%Y%m%d-%H%M%S.log"),
+            filetypes=[("Log", "*.log *.txt"), ("All files", "*")],
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text("\n".join(line for _lvl, line in self.log_lines) + "\n", encoding="utf-8")
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not save the log:\n{e}")
 
     # -- helpers ---------------------------------------------------------
     def set_status(self, text: str, colour: str = TEXT_MUTED) -> None:
@@ -1605,6 +1986,7 @@ class MinerUI:
         self.settings["config_path"] = self.config_path.get()
         self.settings["geometry"] = self.master.geometry()
         self.settings["page"] = getattr(self, "current_page", "dashboard")
+        self.settings["remote_address"] = self.remote_address.get().strip()
         self.settings["plotter"] = {
             "account": self.plot_account.get(),
             "directory": self.plot_dir.get(),
@@ -1627,6 +2009,7 @@ class MinerUI:
                 return
             self.stop_miner()
             self.stop_plotter()
+        self._stop_poller()
         self.persist_settings()
         self.master.destroy()
 
@@ -1638,6 +2021,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--screenshot-page", default="dashboard", help=argparse.SUPPRESS)
     parser.add_argument("--autostart", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--autoplot", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--remote", help="watch the miner at this status address (host:port) on start")
     args = parser.parse_args(argv)
 
     if ctk is None:
@@ -1649,6 +2033,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     app = MinerUI(root, Path(args.config) if args.config else None)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
 
+    if args.remote:
+        app.remote_address.set(args.remote)
+        root.after(300, app.toggle_remote)
     if args.autostart:
         root.after(300, app.start_miner)
     if args.autoplot:
@@ -1662,7 +2049,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             app.stop_plotter()
             root.destroy()
 
-        root.after(9000 if (args.autostart or args.autoplot) else 1500, shoot)
+        root.after(9000 if (args.autostart or args.autoplot or args.remote) else 1500, shoot)
     root.mainloop()
     return 0
 

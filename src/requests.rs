@@ -92,8 +92,9 @@ impl RequestHandler {
                                 submission_params.nonce,
                                 submission_params.deadline,
                             );
-                            write_or_recover(&metrics).record_submission_success(
+                            write_or_recover(&metrics).record_accepted(
                                 submission_params.account_id,
+                                submission_params.nonce,
                                 submission_params.deadline,
                             );
                         }

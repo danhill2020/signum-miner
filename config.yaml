@@ -48,6 +48,10 @@ submit_only_best: true                # default true
 early_submit_deadline: 600            # default 600s; with submit_only_best, a deadline this
                                       # short is sent immediately (it could expire before the
                                       # round ends), the best is still sent at round end
+#status_listen: '0.0.0.0:9100'       # default off; read-only status endpoint (/status JSON,
+                                      # /metrics Prometheus, /health) for the GUI on another
+                                      # computer or for monitoring. '127.0.0.1:9100' = this
+                                      # machine only. No authentication: LAN only.
 #additional_headers:                  # add/overwrite html header
 #  "AccountKey" : "1234567890"
 

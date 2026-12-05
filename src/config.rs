@@ -126,6 +126,11 @@ pub struct Cfg {
     /// With `submit_only_best`, a deadline at or below this many seconds is
     /// submitted as soon as it is found instead of at the end of the round,
     /// so it can still forge the block.  0 disables early submission.
+    /// Address for the read-only status endpoint (`/status`, `/metrics`,
+    /// `/health`), e.g. "127.0.0.1:9100" or "0.0.0.0:9100"; unset = off.
+    #[serde(default, deserialize_with = "deserialize_listen")]
+    pub status_listen: Option<String>,
+
     #[serde(default = "default_early_submit_deadline")]
     pub early_submit_deadline: u64,
 
@@ -171,6 +176,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "show_drive_stats",
     "submit_only_best",
     "early_submit_deadline",
+    "status_listen",
     "benchmark_only",
 ];
 
@@ -217,6 +223,25 @@ where
 {
     let raw = String::deserialize(deserializer)?;
     parse_pool_url(&raw).map_err(serde::de::Error::custom)
+}
+
+/// `status_listen`: empty or missing means off; otherwise an IP address and
+/// port such as "127.0.0.1:9100", "0.0.0.0:9100" or "[::]:9100".
+fn deserialize_listen<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    let Some(raw) = raw.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<std::net::SocketAddr>().map_err(|_| {
+        serde::de::Error::custom(format!(
+            "status_listen '{}' is not an address and port; use e.g. '127.0.0.1:9100' (this computer only) or '0.0.0.0:9100' (whole network)",
+            raw
+        ))
+    })?;
+    Ok(Some(raw))
 }
 
 fn default_secret_phrase() -> HashMap<u64, String> {
@@ -620,6 +645,25 @@ mod tests {
         assert!(err.contains("invalid url"), "{}", err);
         let err = parse_pool_url("mailto://someone").unwrap_err();
         assert!(err.contains("scheme"), "{}", err);
+    }
+
+    #[test]
+    fn status_listen_is_optional_and_validated() {
+        let base = "plot_dirs: []\nurl: 'http://localhost:8125'\n";
+        assert_eq!(parse_cfg(base, "inline").unwrap().status_listen, None);
+        let cfg = parse_cfg(&format!("{}status_listen: ''\n", base), "inline").unwrap();
+        assert_eq!(cfg.status_listen, None);
+        let cfg = parse_cfg(
+            &format!("{}status_listen: '0.0.0.0:9100'\n", base),
+            "inline",
+        )
+        .unwrap();
+        assert_eq!(cfg.status_listen.as_deref(), Some("0.0.0.0:9100"));
+        let cfg = parse_cfg(&format!("{}status_listen: '[::1]:9100'\n", base), "inline").unwrap();
+        assert_eq!(cfg.status_listen.as_deref(), Some("[::1]:9100"));
+        let err = parse_cfg(&format!("{}status_listen: 'pi5:9100'\n", base), "inline").unwrap_err();
+        assert!(err.contains("status_listen"), "{}", err);
+        assert!(parse_cfg(&format!("{}status_listen: '9100'\n", base), "inline").is_err());
     }
 
     #[test]
